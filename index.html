@@ -2592,17 +2592,35 @@ if(!window.__act0){
   if(!a||!btn) return;
   a.loop=true; a.volume=0.9;
   var evs=['pointerdown','touchstart','mousedown','click','keydown','touchend'];
-  var userMuted=false, started=false, ac=null, waGain=null, waTried=false, hintT=0, tries=0;
+  var userMuted=false, started=false, hintT=0, tries=0;
+  var mode=null;            /* null | 'el' | 'wa'  — exactly one playback path ever wins */
+  var ac=null, waSrc=null, waGain=null, elDead=false;
   window.__bgmErr='';
   function paint(){ btn.classList.toggle('muted', !!userMuted); }
-  function showHint(){ if(started) return; if(hint){ hint.classList.add('on'); } }
-  function hideHint(){ if(hint){ hint.classList.remove('on'); } }
+  function showHint(){ if(started) return; if(hint) hint.classList.add('on'); }
+  function hideHint(){ if(hint) hint.classList.remove('on'); }
   function markStarted(){
     if(started) return;
     started=true; btn.classList.add('on'); hideHint(); clearTimeout(hintT);
   }
-  a.addEventListener('playing',markStarted);
-  a.addEventListener('timeupdate',function(){ if(a.currentTime>0.05&&!a.paused) markStarted(); });
+  a.addEventListener('playing',function(){
+    if(mode==='wa'){ try{ a.pause(); }catch(e){} return; }   /* the other path already owns the sound */
+    mode='el'; markStarted();
+  });
+  a.addEventListener('timeupdate',function(){
+    if(mode==='wa') return;
+    if(!a.paused && a.currentTime>0.05){ mode='el'; markStarted(); }
+  });
+  function killEl(){
+    elDead=true;
+    try{ a.pause(); }catch(e){}
+    try{ a.currentTime=0; }catch(e){}
+    try{ a.muted=true; a.setAttribute('muted',''); }catch(e){}
+  }
+  function killWa(){
+    if(waSrc){ try{ waSrc.stop(0); }catch(e){} try{ waSrc.disconnect(); }catch(e){} waSrc=null; }
+    if(waGain){ try{ waGain.disconnect(); }catch(e){} waGain=null; }
+  }
   function ctx(){
     try{
       var AC=window.AudioContext||window.webkitAudioContext;
@@ -2614,40 +2632,53 @@ if(!window.__act0){
       return ac;
     }catch(e){ return null; }
   }
-  function waFallback(){
-    if(waTried||started) return;
-    waTried=true;
+  function waStart(){
+    if(mode||started) return;
     var c=ctx(); if(!c) return;
+    killEl();                        /* the element must be silent before the buffer starts */
+    mode='wa';
     var url=a.currentSrc||a.src;
     var pr;
-    try{ pr=fetch(url,{cache:'force-cache'}); }catch(e){ window.__bgmErr+=' | wa-fetch:'+String(e); return; }
+    try{ pr=fetch(url,{cache:'force-cache'}); }catch(e){ mode=null; elDead=false; window.__bgmErr+=' | wa-fetch:'+String(e); return; }
     pr.then(function(r){ return r.arrayBuffer(); }).then(function(buf){
       return new Promise(function(res,rej){ c.decodeAudioData(buf,res,rej); });
     }).then(function(ab){
-      if(started) return;
-      var s=c.createBufferSource(); s.buffer=ab; s.loop=true;
+      if(mode!=='wa') return;
+      killWa();
+      waSrc=c.createBufferSource(); waSrc.buffer=ab; waSrc.loop=true;
       waGain=c.createGain(); waGain.gain.value=userMuted?0:0.9;
-      s.connect(waGain); waGain.connect(c.destination); s.start(0);
-      window.__bgmWA=s; markStarted();
-    }).catch(function(e){ window.__bgmErr+=' | wa:'+String(e&&e.name||e); });
+      waSrc.connect(waGain); waGain.connect(c.destination); waSrc.start(0);
+      window.__bgmWA=waSrc;
+      markStarted();
+    }).catch(function(e){
+      window.__bgmErr+=' | wa:'+String(e&&e.name||e);
+      if(mode==='wa'&&!started){ mode=null; elDead=false; }   /* give the element path back */
+    });
   }
   function attempt(){
+    if(mode==='wa'||elDead) return;
     tries++;
     if(!userMuted && a.muted){ a.muted=false; a.removeAttribute('muted'); paint(); }
     if(a.error||a.readyState===0){ try{ a.load(); }catch(e){} }
     var p=a.play();
     if(p&&p.then){
-      p.then(function(){ markStarted(); }).catch(function(e){
+      p.then(function(){
+        if(mode==='wa'){ try{ a.pause(); }catch(e){} return; }
+        mode='el'; markStarted();
+      }).catch(function(e){
         window.__bgmErr=String(e&&e.name||e);
-        if(tries>=2) waFallback();
       });
     }
     if(!ac) ctx();
+    setTimeout(function(){
+      if(mode||started) return;
+      if(a.error||a.paused) waStart();
+    },1600);
   }
   function gesture(){
-    if(!a.paused && !a.muted && a.currentTime>0){ markStarted(); return; }
+    if(mode==='wa'){ if(ac&&ac.state==='suspended'){ var r=ac.resume(); if(r&&r.catch) r.catch(function(){}); } if(!a.muted&&waGain) waGain.gain.value=0.9; return; }
+    if(!a.paused && a.currentTime>0){ mode='el'; markStarted(); return; }
     attempt();
-    if(tries===2) setTimeout(function(){ if(!started) waFallback(); },1200);
   }
   evs.forEach(function(e){ document.addEventListener(e,gesture,true); });
   ['pointerdown','touchstart','mousedown'].forEach(function(e){
@@ -2656,12 +2687,13 @@ if(!window.__act0){
   btn.addEventListener('click',function(e){
     e.preventDefault(); e.stopPropagation();
     if(userMuted){
-      userMuted=false; a.muted=false; a.removeAttribute('muted');
-      if(waGain) waGain.gain.value=0.9;
-      var p=a.play(); if(p&&p.catch) p.catch(function(){});
+      userMuted=false;
+      if(mode==='wa'){ if(waGain) waGain.gain.value=0.9; }
+      else { a.muted=false; a.removeAttribute('muted'); var p=a.play(); if(p&&p.catch) p.catch(function(){}); }
     } else {
-      userMuted=true; a.muted=true; a.setAttribute('muted','');
-      if(waGain) waGain.gain.value=0;
+      userMuted=true;
+      if(mode==='wa'){ if(waGain) waGain.gain.value=0; }
+      else { a.muted=true; a.setAttribute('muted',''); }
     }
     paint();
   });
@@ -2669,7 +2701,11 @@ if(!window.__act0){
   attempt();
   hintT=setTimeout(showHint,2600);
   window.__bgm=a;
-  window.__bgmState=function(){ return {started:started,tries:tries,paused:a.paused,muted:a.muted,t:a.currentTime,rs:a.readyState,ns:a.networkState,err:a.error&&a.error.code,msg:window.__bgmErr,wa:!!window.__bgmWA}; };
+  window.__bgmState=function(){
+    return {mode:mode,started:started,tries:tries,paused:a.paused,muted:a.muted,t:+a.currentTime.toFixed(2),
+      rs:a.readyState,ns:a.networkState,err:a.error&&a.error.code,msg:window.__bgmErr,
+      wa:!!window.__bgmWA, waRunning:!!(window.__bgmWA&&window.__bgmWA.context&&window.__bgmWA.context.state==='running')};
+  };
 })();
 
 </script>
