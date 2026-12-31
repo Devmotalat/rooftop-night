@@ -2561,6 +2561,7 @@ if(!window.__act0){
 
 })();
 </script>
+<link rel="preload" as="audio" href="song.mp3">
 <audio id="bgm" loop playsinline preload="auto" src="song.mp3"></audio>
 <style>
 #a0mute{position:fixed;top:12px;right:12px;width:34px;height:34px;border-radius:50%;
@@ -2579,40 +2580,98 @@ if(!window.__act0){
  <svg class="sp-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.4L12 5.6v12.8L7.4 14.5H4z"/><path d="M16.2 8.6a4.6 4.6 0 0 1 0 6.8"/><path d="M18.8 6a8 8 0 0 1 0 12"/></svg>
  <svg class="sp-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.4L12 5.6v12.8L7.4 14.5H4z"/><path d="M16.4 9.6l5 4.8"/><path d="M21.4 9.6l-5 4.8"/></svg>
 </button>
+<div id="a0sndhint">دوس في أي حتة تشغّل الأغنية</div>
+<style>
+#a0sndhint{position:fixed;left:0;right:0;bottom:16px;text-align:center;font-family:ui-monospace,Menlo,Consolas,monospace;
+ font-size:11px;letter-spacing:.02em;color:rgba(217,193,150,.0);transition:color .5s ease;pointer-events:none;z-index:2147483000}
+#a0sndhint.on{color:rgba(217,193,150,.62)}
+</style>
 <script>
 (function(){
-  var a=document.getElementById('bgm'), btn=document.getElementById('a0mute');
+  var a=document.getElementById('bgm'), btn=document.getElementById('a0mute'), hint=document.getElementById('a0sndhint');
+  if(!a||!btn) return;
   a.loop=true; a.volume=0.9;
   var evs=['pointerdown','touchstart','mousedown','click','keydown','touchend'];
-  var armed=false, userMuted=false;
-  function paint(){ btn.classList.toggle('muted', !!a.muted); }
-  function disarm(){ if(!armed) return; armed=false; evs.forEach(function(e){ document.removeEventListener(e,gesture,true); }); }
-  function gesture(){
-    if(a.paused){ var p=a.play(); if(p&&p.catch) p.catch(function(){}); }
-    if(!userMuted && a.muted){ a.muted=false; a.removeAttribute('muted'); if(a.currentTime>2.0){ try{ a.currentTime=0; }catch(e){} } paint(); }
-    if(!a.paused && !a.muted) disarm();
+  var userMuted=false, started=false, ac=null, waGain=null, waTried=false, hintT=0, tries=0;
+  window.__bgmErr='';
+  function paint(){ btn.classList.toggle('muted', !!userMuted); }
+  function showHint(){ if(started) return; if(hint){ hint.classList.add('on'); } }
+  function hideHint(){ if(hint){ hint.classList.remove('on'); } }
+  function markStarted(){
+    if(started) return;
+    started=true; btn.classList.add('on'); hideHint(); clearTimeout(hintT);
   }
-  function arm(){ if(armed) return; armed=true; evs.forEach(function(e){ document.addEventListener(e,gesture,true); }); }
-  function kick(){
+  a.addEventListener('playing',markStarted);
+  a.addEventListener('timeupdate',function(){ if(a.currentTime>0.05&&!a.paused) markStarted(); });
+  function ctx(){
+    try{
+      var AC=window.AudioContext||window.webkitAudioContext;
+      if(!AC) return null;
+      if(!ac) ac=new AC();
+      if(ac.state==='suspended'){ var r=ac.resume(); if(r&&r.catch) r.catch(function(){}); }
+      var b=ac.createBuffer(1,1,22050), s=ac.createBufferSource();
+      s.buffer=b; s.connect(ac.destination); s.start(0);
+      return ac;
+    }catch(e){ return null; }
+  }
+  function waFallback(){
+    if(waTried||started) return;
+    waTried=true;
+    var c=ctx(); if(!c) return;
+    var url=a.currentSrc||a.src;
+    var pr;
+    try{ pr=fetch(url,{cache:'force-cache'}); }catch(e){ window.__bgmErr+=' | wa-fetch:'+String(e); return; }
+    pr.then(function(r){ return r.arrayBuffer(); }).then(function(buf){
+      return new Promise(function(res,rej){ c.decodeAudioData(buf,res,rej); });
+    }).then(function(ab){
+      if(started) return;
+      var s=c.createBufferSource(); s.buffer=ab; s.loop=true;
+      waGain=c.createGain(); waGain.gain.value=userMuted?0:0.9;
+      s.connect(waGain); waGain.connect(c.destination); s.start(0);
+      window.__bgmWA=s; markStarted();
+    }).catch(function(e){ window.__bgmErr+=' | wa:'+String(e&&e.name||e); });
+  }
+  function attempt(){
+    tries++;
+    if(!userMuted && a.muted){ a.muted=false; a.removeAttribute('muted'); paint(); }
+    if(a.error||a.readyState===0){ try{ a.load(); }catch(e){} }
     var p=a.play();
-    if(!p||!p.then){ arm(); return; }
-    p.catch(function(){
-      a.muted=true; a.setAttribute('muted',''); paint();
-      (function tryMuted(n){ var p2=a.play(); if(p2&&p2.catch) p2.catch(function(){ if(n>0) setTimeout(function(){ tryMuted(n-1); },160); }); })(3);
-      arm();
-    });
+    if(p&&p.then){
+      p.then(function(){ markStarted(); }).catch(function(e){
+        window.__bgmErr=String(e&&e.name||e);
+        if(tries>=2) waFallback();
+      });
+    }
+    if(!ac) ctx();
   }
-  a.addEventListener('playing',function(){ btn.classList.add('on'); });
-  ['pointerdown','touchstart','mousedown'].forEach(function(e){ btn.addEventListener(e,function(ev){ ev.stopPropagation(); },{passive:true}); });
+  function gesture(){
+    if(!a.paused && !a.muted && a.currentTime>0){ markStarted(); return; }
+    attempt();
+    if(tries===2) setTimeout(function(){ if(!started) waFallback(); },1200);
+  }
+  evs.forEach(function(e){ document.addEventListener(e,gesture,true); });
+  ['pointerdown','touchstart','mousedown'].forEach(function(e){
+    btn.addEventListener(e,function(ev){ ev.stopPropagation(); },{passive:true});
+  });
   btn.addEventListener('click',function(e){
     e.preventDefault(); e.stopPropagation();
-    if(a.muted){ userMuted=false; a.muted=false; a.removeAttribute('muted'); var p=a.play(); if(p&&p.catch) p.catch(function(){}); }
-    else { userMuted=true; a.muted=true; a.setAttribute('muted',''); }
+    if(userMuted){
+      userMuted=false; a.muted=false; a.removeAttribute('muted');
+      if(waGain) waGain.gain.value=0.9;
+      var p=a.play(); if(p&&p.catch) p.catch(function(){});
+    } else {
+      userMuted=true; a.muted=true; a.setAttribute('muted','');
+      if(waGain) waGain.gain.value=0;
+    }
     paint();
   });
-  paint(); kick();
+  paint();
+  attempt();
+  hintT=setTimeout(showHint,2600);
   window.__bgm=a;
+  window.__bgmState=function(){ return {started:started,tries:tries,paused:a.paused,muted:a.muted,t:a.currentTime,rs:a.readyState,ns:a.networkState,err:a.error&&a.error.code,msg:window.__bgmErr,wa:!!window.__bgmWA}; };
 })();
+
 </script>
 </body>
 </html>
